@@ -400,8 +400,18 @@ class DocumentTypeInferenceService:
     ) -> Tuple[List[str], float, Dict[str, Any]]:
         """Infer document types using combined alias matching and database analysis.
 
-        This method first tries alias-based matching, then enhances results with
-        database metadata analysis for higher accuracy.
+        This method first tries alias-based matching. Only when that finds no confident,
+        explicit document-type mention does it fall back to database "dominant type"
+        analysis - and only when project_ids scopes that analysis to the right project(s).
+
+        A query like "Application documents for LNG projects" should first resolve "LNG"
+        to actual LNG projects, then rank document types within those projects - not the
+        other way around. The database heuristic infers a type from whichever type happens
+        to dominate documents matching the query's general keywords; without a confident
+        project scope that's dominated by noise from the whole corpus, and even with one,
+        it's still just a statistical guess. It must never be allowed to override or dilute
+        a document type the user actually named (like "Application" here), and should not
+        run at all as a hard filter when we don't know which project(s) to look within.
 
         Args:
             query: The search query text.
@@ -414,39 +424,45 @@ class DocumentTypeInferenceService:
                 - float: Combined confidence score
                 - Dict[str, Any]: Detailed inference metadata
         """
-        # Step 1: Try alias-based matching
+        # Step 1: Try alias-based matching first - an explicit document-type mention from
+        # the user is a stronger, more direct signal than a statistical guess and should win outright.
         alias_ids, alias_conf, alias_meta = self.infer_document_types_from_query(query, confidence_threshold)
 
-        # Step 2: Try database-based matching
-        db_ids, db_conf, db_meta = self.infer_from_database_metadata(query, project_ids)
-
-        # Combine results
         if alias_ids and alias_conf >= confidence_threshold:
-            # Alias matching succeeded with high confidence
-            if db_ids and db_conf >= 0.5:
-                # Database also found types - merge if they agree
-                combined_ids = list(set(alias_ids + db_ids))
-                combined_conf = max(alias_conf, db_conf)
-                method = "combined_alias_and_database"
-            else:
-                combined_ids = alias_ids
-                combined_conf = alias_conf
-                method = "alias_matching"
-        elif db_ids and db_conf >= confidence_threshold:
-            # Only database matching succeeded
-            combined_ids = db_ids
-            combined_conf = db_conf
-            method = "database_metadata"
-        elif alias_ids or db_ids:
-            # Lower confidence results available
-            combined_ids = alias_ids if alias_ids else db_ids
-            combined_conf = max(alias_conf, db_conf)
-            method = "low_confidence_fallback"
+            combined_ids = alias_ids
+            combined_conf = alias_conf
+            method = "alias_matching"
+            db_ids, db_conf, db_meta = [], 0.0, {
+                "method": "database_metadata",
+                "skipped": "alias matching already found a confident explicit document type"
+            }
         else:
-            # No results from either method
-            combined_ids = []
-            combined_conf = 0.0
-            method = "no_match"
+            # Step 2: No confident explicit mention - fall back to database-driven inference,
+            # but only when scoped to a known project. Without that scope, "dominant type" is
+            # meaningless: it reflects whatever type is common among documents that happen to
+            # match the query's keywords anywhere in the corpus, not what this query is asking for.
+            if project_ids:
+                db_ids, db_conf, db_meta = self.infer_from_database_metadata(query, project_ids)
+            else:
+                db_ids, db_conf, db_meta = [], 0.0, {
+                    "method": "database_metadata",
+                    "skipped": "no confident project scope to analyze document types within"
+                }
+
+            if db_ids and db_conf >= confidence_threshold:
+                combined_ids = db_ids
+                combined_conf = db_conf
+                method = "database_metadata"
+            elif alias_ids or db_ids:
+                # Lower confidence results available
+                combined_ids = alias_ids if alias_ids else db_ids
+                combined_conf = max(alias_conf, db_conf)
+                method = "low_confidence_fallback"
+            else:
+                # No results from either method
+                combined_ids = []
+                combined_conf = 0.0
+                method = "no_match"
 
         logging.info(f"Combined inference: {len(combined_ids)} types, {combined_conf:.2f} confidence, method={method}")
 

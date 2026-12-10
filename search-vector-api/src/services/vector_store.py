@@ -24,6 +24,34 @@ from flask import current_app
 from .embedding import get_embedding
 from .tags.tag_extractor import get_tags
 
+# Cache of (table_name, column_name) -> bool for the lifetime of the process, so
+# keyword search doesn't re-check information_schema on every request to see
+# whether migration 001 (tsv_content full-text column) has been applied.
+_column_existence_cache = {}
+
+
+def _table_has_column(table_name: str, column_name: str) -> bool:
+    """Check whether a table has a given column, caching the result per process."""
+    cache_key = (table_name, column_name)
+    if cache_key in _column_existence_cache:
+        return _column_existence_cache[cache_key]
+
+    has_column = False
+    try:
+        with current_app.db_pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM information_schema.columns WHERE table_name = %s AND column_name = %s",
+                    (table_name, column_name),
+                )
+                has_column = cur.fetchone() is not None
+    except Exception as exc:
+        logging.warning(f"Could not check for column '{column_name}' on '{table_name}': {exc}")
+
+    _column_existence_cache[cache_key] = has_column
+    return has_column
+
+
 class VectorStore:
     """
     A service for vector-based and keyword-based document search using pgvector.
@@ -387,10 +415,17 @@ class VectorStore:
     ) -> Union[List[Tuple[Any, ...]], pd.DataFrame]:
         """
         Enhanced keyword search with support for project and document type filtering.
-        
+
         This method combines the keyword search functionality with predicate-based filtering
         similar to semantic_search, providing consistent filtering behavior across all search methods.
-        
+
+        For chunk-level searches (table_name != "documents"), when migration 001 has been
+        applied (tsv_content column present on the chunks table), this bypasses the
+        document-level keyword pre-filter entirely and searches document_chunks directly
+        via full-text search - see _keyword_search_chunks_fulltext. Otherwise it falls back
+        to narrowing by document-level keywords/tags/headings first (Step 1), then
+        chunk-level metadata filtering (Step 2).
+
         Args:
             table_name: The table to search in.
             query: The search query text.
@@ -404,13 +439,39 @@ class VectorStore:
         """
         if weighted_keywords is None:
             raise ValueError("weighted_keywords must be provided by the caller.")
-        
+
         tags = get_tags(query)
         keywords = [keyword for keyword in weighted_keywords]
         start_time = time.time()
 
         # Debug logging
         logging.info(f"VectorStore.keyword_search_with_predicates - Processing predicates: {predicates}")
+
+        # Full-text bypass: when searching chunks and migration 001 (tsv_content) has been
+        # applied, search document_chunks directly instead of first narrowing to documents
+        # matched by the 5-keyword ingestion-time cap. That document-level narrowing was only
+        # an optimization to make the pre-FTS JSONB filter cheaper - tsv_content's own GIN
+        # index makes searching the full chunk corpus directly just as fast, while also
+        # recovering terms present in the chunk text that never made the top-5 TF-IDF
+        # keywords stored at ingestion (e.g. a First Nation name, "fish habitat").
+        if table_name != "documents":
+            chunks_table = current_app.vector_settings.vector_table_name
+            if _table_has_column(chunks_table, "tsv_content"):
+                documents_table = current_app.vector_settings.documents_table_name
+                results = self._keyword_search_chunks_fulltext(
+                    chunks_table, documents_table, query, keywords, tags, limit, predicates
+                )
+                elapsed_time = time.time() - start_time
+                self._log_search_time("Keyword (full-text)", elapsed_time)
+                logging.info(f"VectorStore.keyword_search_with_predicates - Returning {len(results)} chunk results (full-text bypass)")
+                if return_dataframe:
+                    columns = ["id", "content", "metadata"]
+                    df = pd.DataFrame(results, columns=columns)
+                    if not df.empty:
+                        df["id"] = df["id"].astype(str)
+                    return df
+                else:
+                    return results
 
         # Step 1: Find documents that match keywords/tags/headings with optional project/document type filtering
         doc_where_conditions = ["TRUE"]
@@ -458,22 +519,44 @@ class VectorStore:
         doc_where_clause = " AND ".join(doc_where_conditions)
         logging.info(f"VectorStore.keyword_search_with_predicates - Document search WHERE clause: {doc_where_clause}")
         logging.info(f"VectorStore.keyword_search_with_predicates - Document search parameters: {doc_params}")
-        
+
         documents_table = current_app.vector_settings.documents_table_name
+
+        # Rank matching documents by how many of the query's keywords/tags/headings
+        # they actually contain, instead of by document_id (a UUID, so DESC ordering
+        # is effectively random - it neither reflects relevance nor recency).
+        match_score_parts = []
+        match_score_params = []
+        if keywords:
+            match_score_parts.append(
+                "(SELECT count(*) FROM jsonb_array_elements_text(COALESCE(document_keywords, '[]'::jsonb)) k WHERE k = ANY(%s))"
+            )
+            match_score_params.append(keywords)
+            match_score_parts.append(
+                "(SELECT count(*) FROM jsonb_array_elements_text(COALESCE(document_headings, '[]'::jsonb)) h WHERE h = ANY(%s))"
+            )
+            match_score_params.append(keywords)
+        if tags:
+            match_score_parts.append(
+                "(SELECT count(*) FROM jsonb_array_elements_text(COALESCE(document_tags, '[]'::jsonb)) t WHERE t = ANY(%s))"
+            )
+            match_score_params.append(tags)
+        match_score_expr = " + ".join(match_score_parts) if match_score_parts else "0"
+
         doc_search_sql = f"""
         SELECT document_id
         FROM {documents_table}
         WHERE {doc_where_clause}
-        ORDER BY document_id DESC
+        ORDER BY ({match_score_expr}) DESC, created_at DESC
         LIMIT %s
         """
-        doc_params.append(limit)
-        
+        doc_params_final = doc_params + match_score_params + [limit]
+
         with current_app.db_pool.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(doc_search_sql, doc_params)
+                cur.execute(doc_search_sql, doc_params_final)
                 doc_id_results = cur.fetchall()
-                
+
         document_ids = [row[0] for row in doc_id_results]
         logging.info(f"VectorStore.keyword_search_with_predicates - Found {len(document_ids)} matching documents")
 
@@ -488,12 +571,15 @@ class VectorStore:
                 SELECT document_id, content, metadata, document_metadata
                 FROM {documents_table}
                 WHERE document_id IN ({placeholders})
-                ORDER BY document_id DESC
                 """
                 with current_app.db_pool.connection() as conn:
                     with conn.cursor() as cur:
                         cur.execute(fetch_sql, document_ids)
-                        results = cur.fetchall()
+                        fetched_rows = cur.fetchall()
+                # Preserve the relevance order established above rather than
+                # re-sorting by document_id (UUID) again.
+                rows_by_id = {row[0]: row for row in fetched_rows}
+                results = [rows_by_id[doc_id] for doc_id in document_ids if doc_id in rows_by_id]
             
             elapsed_time = time.time() - start_time
             self._log_search_time("Keyword (with predicates)", elapsed_time)
@@ -534,8 +620,12 @@ class VectorStore:
                 
                 if chunk_search_conditions:
                     chunk_where_conditions.append("(" + " OR ".join(chunk_search_conditions) + ")")
-                
+
                 chunk_where_clause = " AND ".join(chunk_where_conditions)
+
+                # NOTE: this path only runs when tsv_content (migration 001) is not yet
+                # present - the full-text bypass above handles the case where it is, so
+                # there's no lexical ranking signal available here beyond id order.
                 chunk_sql = f"""
                 SELECT id, content, metadata
                 FROM {chunks_table}
@@ -543,14 +633,14 @@ class VectorStore:
                 ORDER BY id DESC
                 LIMIT %s
                 """
-                chunk_params.append(limit)
-                
+                chunk_params_final = chunk_params + [limit]
+
                 logging.info(f"VectorStore.keyword_search_with_predicates - Chunk search WHERE clause: {chunk_where_clause}")
-                logging.info(f"VectorStore.keyword_search_with_predicates - Chunk search parameters: {chunk_params}")
-                
+                logging.info(f"VectorStore.keyword_search_with_predicates - Chunk search parameters: {chunk_params_final}")
+
                 with current_app.db_pool.connection() as conn:
                     with conn.cursor() as cur:
-                        cur.execute(chunk_sql, chunk_params)
+                        cur.execute(chunk_sql, chunk_params_final)
                         results = cur.fetchall()
             
             elapsed_time = time.time() - start_time
@@ -565,6 +655,92 @@ class VectorStore:
                 return df
             else:
                 return results
+
+    def _keyword_search_chunks_fulltext(
+        self,
+        chunks_table: str,
+        documents_table: str,
+        query: str,
+        keywords: List[str],
+        tags: List[str],
+        limit: int,
+        predicates: Optional[dict],
+    ) -> List[Tuple[Any, ...]]:
+        """Search document_chunks directly using full-text search on chunk content.
+
+        Used by keyword_search_with_predicates once migration 001 (tsv_content) has been
+        applied. Skips the document-level pre-filter entirely: that narrowing only existed
+        to make the pre-FTS JSONB keyword/tag filter cheaper, and tsv_content's own GIN
+        index makes searching the full chunk corpus directly just as fast. Matching against
+        tsv_content (built from full chunk content) also recovers terms present in the text
+        that never made the 5-keyword cap stored at ingestion time, while the metadata
+        conditions are kept alongside it (OR'd in) in case of tokenization mismatches.
+
+        Args:
+            chunks_table: The document_chunks table name.
+            documents_table: The documents table name (for the document_type_ids subquery).
+            query: The raw search query text.
+            keywords: Extracted keywords for the query.
+            tags: Extracted tags for the query.
+            limit: Maximum number of chunks to return.
+            predicates: Optional project_ids / document_type_ids filters.
+
+        Returns:
+            A list of (id, content, metadata) tuples.
+        """
+        where_conditions = ["TRUE"]
+        params = []
+
+        match_conditions = ["tsv_content @@ plainto_tsquery('english', %s)"]
+        params.append(query)
+        if keywords:
+            match_conditions.append("(metadata->'keywords') ?| %s")
+            params.append(keywords)
+            match_conditions.append("(metadata->'headings') ?| %s")
+            params.append(keywords)
+        if tags:
+            match_conditions.append("(metadata->'tags') ?| %s")
+            params.append(tags)
+            match_conditions.append("(metadata->'headings') ?| %s")
+            params.append(tags)
+        where_conditions.append("(" + " OR ".join(match_conditions) + ")")
+
+        if predicates:
+            logging.info(f"VectorStore._keyword_search_chunks_fulltext - Processing predicates: {predicates}")
+            for key, value in predicates.items():
+                if key == 'project_ids':
+                    if value and len(value) > 0:
+                        placeholders = ','.join(['%s'] * len(value))
+                        where_conditions.append(f"project_id IN ({placeholders})")
+                        params.extend(value)
+                elif key == 'document_type_ids':
+                    if value and len(value) > 0:
+                        placeholders = ','.join(['%s'] * len(value))
+                        where_conditions.append(f"""
+                            document_id IN (
+                                SELECT document_id FROM {documents_table}
+                                WHERE document_metadata->>'document_type_id' IN ({placeholders})
+                            )
+                        """)
+                        params.extend(value)
+
+        where_clause = " AND ".join(where_conditions)
+        sql = f"""
+        SELECT id, content, metadata
+        FROM {chunks_table}
+        WHERE {where_clause}
+        ORDER BY ts_rank(tsv_content, plainto_tsquery('english', %s)) DESC NULLS LAST, id DESC
+        LIMIT %s
+        """
+        params_final = params + [query, limit]
+
+        logging.info(f"VectorStore._keyword_search_chunks_fulltext - WHERE clause: {where_clause}")
+        logging.info(f"VectorStore._keyword_search_chunks_fulltext - Parameters: {params_final}")
+
+        with current_app.db_pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params_final)
+                return cur.fetchall()
 
     def document_level_search(
         self,
@@ -946,11 +1122,18 @@ class VectorStore:
             # Prepare parameters: embedding, document_ids, embedding again, limit
             params = [embedding_list] + document_ids + [embedding_list, limit]
 
-        # Execute the query using psycopg
-        with current_app.db_pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(search_sql, params)
-                results = cur.fetchall()
+        # Execute the query using psycopgop
+        try:
+            with current_app.db_pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(search_sql, params)
+                    results = cur.fetchall()
+        except Exception as e:
+            logging.error(f"Database error during chunk search within documents: {e}", exc_info=True)
+            if return_dataframe:
+                return pd.DataFrame(columns=["id", "metadata", "content", "document_id", "project_id", "similarity"])
+            else:
+                return []
 
         elapsed_time = time.time() - start_time
         self._log_search_time("Chunk-within-documents", elapsed_time)

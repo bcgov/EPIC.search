@@ -163,7 +163,7 @@ class ToolsService:
             return response
             
         except Exception as e:
-            logging.error(f"Error retrieving projects list: {e}")
+            logging.error(f"Error retrieving projects list: {e}", exc_info=True)
             return {
                 "projects": [],
                 "total_projects": 0,
@@ -220,51 +220,55 @@ class ToolsService:
                 logging.warning(f"Disk cache load failed, recomputing: {exc}")
 
         # --- 3. Compute embeddings ---
-        descriptions, project_ids, project_names = [], [], []
-        for p in projects:
-            meta = p.get("project_metadata") or {}
-            if isinstance(meta, str):
-                try:
-                    meta = json.loads(meta)
-                except Exception:
-                    meta = {}
-            descriptions.append(_build_project_description(p["project_name"], meta))
-            project_ids.append(p["project_id"])
-            project_names.append(p["project_name"])
-
-        logging.info(f"Computing embeddings for {len(descriptions)} projects (short descriptions)…")
-        t0 = time.time()
-
-        from services.embedding import get_embedding
-        batch_size = 64
-        batches = [get_embedding(descriptions[i:i + batch_size]) for i in range(0, len(descriptions), batch_size)]
-        embeddings = np.vstack(batches)
-
-        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-        embeddings = embeddings / np.maximum(norms, 1e-10)
-
-        logging.info(f"Project embeddings computed in {time.time() - t0:.1f}s ({embeddings.shape})")
-
-        # Save to disk (atomic write so other workers see a complete file)
         try:
-            tmp_fd, tmp_path = tempfile.mkstemp(dir=_EMBED_CACHE_DIR, suffix=".npz")
-            os.close(tmp_fd)
-            np.savez(tmp_path, embeddings=embeddings,
-                     project_ids=np.array(project_ids),
-                     project_names=np.array(project_names))
-            os.replace(tmp_path, disk_path)  # atomic on POSIX
-            logging.info(f"Project embeddings saved to disk: {disk_path}")
-        except Exception as exc:
-            logging.warning(f"Could not save embeddings to disk: {exc}")
+            descriptions, project_ids, project_names = [], [], []
+            for p in projects:
+                meta = p.get("project_metadata") or {}
+                if isinstance(meta, str):
+                    try:
+                        meta = json.loads(meta)
+                    except Exception:
+                        meta = {}
+                descriptions.append(_build_project_description(p["project_name"], meta))
+                project_ids.append(p["project_id"])
+                project_names.append(p["project_name"])
 
-        with _emb_cache_lock:
-            _project_emb_cache.update({
-                "embeddings": embeddings,
-                "project_ids": project_ids,
-                "project_names": project_names,
-                "cache_key": cache_key,
-            })
-        return embeddings, project_ids, project_names
+            logging.info(f"Computing embeddings for {len(descriptions)} projects (short descriptions)…")
+            t0 = time.time()
+
+            from services.embedding import get_embedding
+            batch_size = 64
+            batches = [get_embedding(descriptions[i:i + batch_size]) for i in range(0, len(descriptions), batch_size)]
+            embeddings = np.vstack(batches)
+
+            norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+            embeddings = embeddings / np.maximum(norms, 1e-10)
+
+            logging.info(f"Project embeddings computed in {time.time() - t0:.1f}s ({embeddings.shape})")
+
+            # Save to disk (atomic write so other workers see a complete file)
+            try:
+                tmp_fd, tmp_path = tempfile.mkstemp(dir=_EMBED_CACHE_DIR, suffix=".npz")
+                os.close(tmp_fd)
+                np.savez(tmp_path, embeddings=embeddings,
+                         project_ids=np.array(project_ids),
+                         project_names=np.array(project_names))
+                os.replace(tmp_path, disk_path)  # atomic on POSIX
+                logging.info(f"Project embeddings saved to disk: {disk_path}")
+            except Exception as exc:
+                logging.warning(f"Could not save embeddings to disk: {exc}")
+
+            with _emb_cache_lock:
+                _project_emb_cache.update({
+                    "embeddings": embeddings,
+                    "project_ids": project_ids,
+                    "project_names": project_names,
+                    "cache_key": cache_key,
+                })
+            return embeddings, project_ids, project_names
+        except Exception as e:
+            logging.error(f"Error computing project embeddings: {e}", exc_info=True)
+            return None, [], []
 
     @classmethod
     def match_projects_by_embedding(cls, query: str, top_k: int = 3, threshold: float = 0.55) -> List[Dict]:
@@ -309,7 +313,7 @@ class ToolsService:
             return results
 
         except Exception as exc:
-            logging.error(f"match_projects_by_embedding failed: {exc}")
+            logging.error(f"match_projects_by_embedding failed: {exc}", exc_info=True)
             return []
 
     @classmethod

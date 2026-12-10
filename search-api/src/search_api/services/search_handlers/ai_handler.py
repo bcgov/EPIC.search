@@ -2605,5 +2605,5 @@ For example, you could ask:
             return result
 
         except Exception as e:
-            current_app.logger.warning(f"🔍 AI MODE: Failed to extract metadata fields: {e}")
+            current_app.logger.warning(f"🔍 AI MODE: Failed to extract metadata fields: {e}", exc_info=True)
             return None
