@@ -131,7 +131,7 @@ class ProjectInferenceService:
             return project_ids, confidence, inference_metadata
             
         except Exception as e:
-            logging.error(f"Error in project inference: {e}")
+            logging.error(f"Error in project inference: {e}", exc_info=True)
             inference_metadata["error"] = str(e)
             return [], 0.0, inference_metadata
     
@@ -176,6 +176,18 @@ class ProjectInferenceService:
 
         query_lower = query.lower()
         words = re.findall(r'\b\w+\b', query_lower)
+
+        # Correct single-word typos of known distinctive project words (e.g. "criboo" ->
+        # "cariboo") before candidate generation. Without this, a misspelled project word
+        # never enters `distinctive_project_words`/`project_name_words` membership checks
+        # below (or the equivalent exact-overlap check in _match_entities_to_projects), so
+        # inference silently loses the project constraint on a single typo.
+        corrected_words = self._resolve_word_typos(words, distinctive_project_words)
+        if corrected_words != words:
+            word_iter = iter(corrected_words)
+            query_lower = re.sub(r'\b\w+\b', lambda m: next(word_iter), query_lower)
+            words = corrected_words
+
         candidates = []
         candidate_scores = {}  # Track quality scores for candidates
 
@@ -271,7 +283,60 @@ class ProjectInferenceService:
 
         logging.debug(f"Generated {len(entities)} candidate entities from query '{query}': {entities}")
         return entities
-    
+
+    def _resolve_word_typos(
+        self,
+        words: List[str],
+        distinctive_project_words: set,
+        min_similarity: float = 0.85,
+    ) -> List[str]:
+        """Correct query words that are near-misses of a known distinctive project word.
+
+        Deliberately conservative: only corrects a word when it is very close
+        (SequenceMatcher ratio >= min_similarity) to exactly one vocabulary word, so an
+        unrelated word (e.g. "gold", "mine") is never coerced into a spurious match. This
+        exists because every downstream matching step (candidate generation here, and the
+        distinctive-word-overlap check in _match_entities_to_projects) relies on exact
+        string/set membership - a single typo in a distinctive project word would otherwise
+        silently drop the project constraint entirely rather than degrade gracefully.
+
+        Args:
+            words: Tokenized query words (lowercase).
+            distinctive_project_words: Known non-generic words from project names.
+            min_similarity: Minimum SequenceMatcher ratio required to accept a correction.
+
+        Returns:
+            List[str]: words with any high-confidence typo corrections applied.
+        """
+        if not distinctive_project_words:
+            return words
+
+        resolved = []
+        for word in words:
+            # Already exact, or too short for fuzzy matching to be reliable
+            if word in distinctive_project_words or len(word) < 4:
+                resolved.append(word)
+                continue
+
+            best_match = None
+            best_ratio = 0.0
+            for vocab_word in distinctive_project_words:
+                # Cheap pre-filter to skip obviously-unrelated words before the O(n*m) ratio call
+                if abs(len(vocab_word) - len(word)) > 2:
+                    continue
+                ratio = SequenceMatcher(None, word, vocab_word).ratio()
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    best_match = vocab_word
+
+            if best_match and best_ratio >= min_similarity:
+                logging.info(f"Project inference typo correction: '{word}' -> '{best_match}' (similarity={best_ratio:.3f})")
+                resolved.append(best_match)
+            else:
+                resolved.append(word)
+
+        return resolved
+
     def _get_projects_cached(self) -> pd.DataFrame:
         """Get all projects with caching for performance.
         

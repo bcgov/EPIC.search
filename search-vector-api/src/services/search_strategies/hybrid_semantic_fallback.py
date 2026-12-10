@@ -6,6 +6,7 @@ method and keyword search as a fallback, optimized for high-quality results.
 
 import logging
 import time
+import pandas as pd
 from flask import current_app
 from typing import Tuple, List, Optional, Dict, Any
 
@@ -54,27 +55,31 @@ def perform_chunk_search_within_documents(vec_store, document_ids, query, limit)
 
 
 class HybridSemanticFallbackStrategy(BaseSearchStrategy):
-    """Hybrid search strategy with semantic search and keyword fallback.
-    
+    """Hybrid search strategy combining document-scoped and corpus-wide semantic search.
+
     This is the default search strategy that provides optimal balance between
     efficiency and result quality through a multi-stage approach:
-    
-    Stage 1: Document-level keyword filtering for efficiency
-    Stage 2: Semantic search within relevant documents for quality
-    Fallback 2.1: Semantic search across all chunks if no documents found
-    Fallback 2.2: Keyword search if semantic search fails
+
+    Stage 1: Document-level keyword filtering to find likely-relevant documents
+    Stage 2: Semantic search within those documents (precision) AND across the
+             full chunk corpus (recall), merged before re-ranking. Document-level
+             filtering is an unranked keyword/tag match, so it must never be the
+             sole gate on whether the full corpus gets semantically searched -
+             otherwise a narrow/weak metadata match can suppress better semantic
+             matches elsewhere in the corpus.
+    Fallback 2.1: Keyword search if both semantic searches return no results
     Stage 3: Cross-encoder re-ranking for optimal relevance ordering
     """
-    
+
     @property
     def strategy_name(self) -> str:
         return "HYBRID_SEMANTIC_FALLBACK"
-    
+
     @property
     def description(self) -> str:
-        return ("Multi-stage hybrid search with document filtering, semantic search within "
-                "relevant documents, semantic fallback across all chunks, and keyword fallback "
-                "as last resort. Optimized for high-quality results with efficiency.")
+        return ("Multi-stage hybrid search combining semantic search within documents "
+                "matched by keyword filtering with semantic search across the full chunk "
+                "corpus, merged before re-ranking, plus keyword fallback as last resort.")
     
     def execute(
         self, 
@@ -144,24 +149,32 @@ class HybridSemanticFallbackStrategy(BaseSearchStrategy):
         document_count = len(relevant_documents) if not relevant_documents.empty else 0
         logging.info(f"HYBRID_SEMANTIC_FALLBACK - Stage 1: Found {document_count} documents")
         
-        # Stage 2: Search chunks within the relevant documents
+        # Stage 2: Search chunks within the documents matched by keyword filtering
+        # (precision boost when the filter matched well)
+        doc_chunk_results = pd.DataFrame()
         if not relevant_documents.empty:
             document_ids = relevant_documents["document_id"].tolist()
-            chunk_results, chunk_search_time = perform_chunk_search_within_documents(
+            doc_chunk_results, chunk_search_time = perform_chunk_search_within_documents(
                 vec_store, document_ids, search_query, chunk_limit
             )
             metrics["chunk_search_ms"] = chunk_search_time
-            chunk_count = len(chunk_results) if not chunk_results.empty else 0
+            chunk_count = len(doc_chunk_results) if not doc_chunk_results.empty else 0
             logging.info(f"HYBRID_SEMANTIC_FALLBACK - Stage 2: Found {chunk_count} chunks in documents")
-        else:
-            # Alternative path: if no documents found, perform semantic search across all chunks
-            logging.info("HYBRID_SEMANTIC_FALLBACK - Stage 2: No documents found, using semantic search across all chunks")
-            chunk_results, semantic_search_time = perform_semantic_search_all_chunks(
-                vec_store, search_query, chunk_limit, project_ids, document_type_ids
-            )
-            metrics["semantic_search_ms"] = semantic_search_time
-            chunk_count = len(chunk_results) if not chunk_results.empty else 0
-            logging.info(f"HYBRID_SEMANTIC_FALLBACK - Semantic fallback found {chunk_count} chunks")
+
+        # Stage 2b: Always also search the full chunk corpus semantically. Document-level
+        # filtering above is an unranked keyword/tag match, not a relevance judgment, so a
+        # narrow or coincidental metadata match must never suppress better semantic matches
+        # that live in documents the filter missed.
+        all_chunk_results, semantic_search_time = perform_semantic_search_all_chunks(
+            vec_store, search_query, chunk_limit, project_ids, document_type_ids
+        )
+        metrics["semantic_search_ms"] = semantic_search_time
+        all_chunk_count = len(all_chunk_results) if not all_chunk_results.empty else 0
+        logging.info(f"HYBRID_SEMANTIC_FALLBACK - Stage 2b: Found {all_chunk_count} chunks via full-corpus semantic search")
+
+        chunk_results = self._merge_chunk_results(doc_chunk_results, all_chunk_results)
+        merged_count = len(chunk_results) if not chunk_results.empty else 0
+        logging.info(f"HYBRID_SEMANTIC_FALLBACK - Stage 2 merged: {merged_count} unique chunks")
         
         # If both document search and semantic search returned no results, try keyword search
         if chunk_results.empty:
@@ -215,8 +228,32 @@ class HybridSemanticFallbackStrategy(BaseSearchStrategy):
         
         # Log completion
         self._log_strategy_completion(len(formatted_data))
-        
+
         return formatted_data, metrics
+
+    def _merge_chunk_results(self, doc_chunk_results: pd.DataFrame, all_chunk_results: pd.DataFrame) -> pd.DataFrame:
+        """Merge document-scoped and full-corpus chunk results, removing duplicates.
+
+        Args:
+            doc_chunk_results (DataFrame): Chunks from documents matched by keyword filtering
+            all_chunk_results (DataFrame): Chunks from semantic search across the full corpus
+
+        Returns:
+            DataFrame: Merged results with duplicate chunk IDs removed, preferring the
+                       document-scoped result when a chunk appears in both.
+        """
+        if doc_chunk_results.empty and all_chunk_results.empty:
+            return pd.DataFrame()
+        elif doc_chunk_results.empty:
+            return all_chunk_results
+        elif all_chunk_results.empty:
+            return doc_chunk_results
+
+        combined_results = pd.concat([doc_chunk_results, all_chunk_results], ignore_index=True)
+        if 'id' in combined_results.columns:
+            combined_results = combined_results.drop_duplicates(subset=['id'], keep='first')
+
+        return combined_results
 
 
 # Register this strategy with the factory

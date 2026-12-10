@@ -2,32 +2,34 @@
 
 ## Azure Implementation
 
+All EPIC Search resources live in resource group **`rg-epic-search`**, inside
+the **EPIC.AI** billing subscriptions of the BC Gov Landing Zone
+(`c4b0a8-dev`, `c4b0a8-test`, `c4b0a8-prod`, `c4b0a8-tools`). This resource
+group is confirmed to be dedicated to EPIC Search — it does not share
+infrastructure with other EAO/AOT systems in the same tenant.
+
 ### Network Architecture
 
 ```mermaid
 graph TB
-    %% Azure Components
-    WebUI["Web UI\n(VITE/NGINX)\nAzure App Service"]
-    WebAPI["Web API\nPrivate Endpoint\nAzure App Service"]
-    VectorAPI["Vector API\nPrivate Endpoint\nAzure App Service"]
-    VectorDB["Vector Database\nAzure PostgreSQL\nFlexible Server"]
-    LLM["LLM Service\n(OLLAMA or Azure OpenAI)\nConfiguration-based\nVM or Azure Service"]
-    Embedder["Document Embedder\nVM"]
-    
-    %% NSG nodes
+    WebUI["search-web<br/>(React/Vite + NGINX)<br/>Azure App Service"]
+    WebAPI["search-api<br/>Private Endpoint<br/>Azure App Service"]
+    VectorAPI["search-vector-api<br/>Private Endpoint<br/>Azure App Service"]
+    VectorDB["vm-postgresql-vector<br/>Azure PostgreSQL Flexible Server<br/>(Standard_D8s_v3, General Purpose)<br/>Private Endpoint"]
+    Embedder["vm-epic-search-embedder<br/>Azure VM<br/>Manual trigger"]
+    AOAI["Azure OpenAI / Microsoft Foundry resource<br/>Private Endpoint"]
+
     FNSG["Frontend NSG"]
     ANSG["API NSG"]
     DNSG["Database NSG"]
     VNSG["VM NSG"]
-    
-    %% Azure-specific connections
+
     FNSG -.->|Secures| FSNET
     ANSG -.->|Secures| ASNET
     DNSG -.->|Secures| DSNET
     VNSG -.->|Secures| VSNET
-    
-    %% Azure Virtual Network Structure
-    subgraph VNET["Azure Virtual Network"]
+
+    subgraph VNET["Azure Virtual Network — rg-epic-search"]
         subgraph FSNET["Frontend Subnet"]
             WebUI
         end
@@ -39,20 +41,51 @@ graph TB
             VectorDB
         end
         subgraph VSNET["VM Subnet"]
-            LLM
             Embedder
         end
     end
+
+    WebUI -->|Private Endpoint| WebAPI
+    WebAPI -->|Private Endpoint| VectorAPI
+    VectorAPI -->|Private Endpoint| VectorDB
+    WebAPI -->|Private Endpoint| AOAI
+    VectorAPI -->|Private Endpoint| AOAI
+    Embedder -->|Populates| VectorDB
+
+    style VNET fill:none,stroke:#9E9E9E,stroke-width:2px
+    style FSNET fill:none,stroke:#BDBDBD,stroke-width:1px,stroke-dasharray:5 5
+    style ASNET fill:none,stroke:#BDBDBD,stroke-width:1px,stroke-dasharray:5 5
+    style DSNET fill:none,stroke:#BDBDBD,stroke-width:1px,stroke-dasharray:5 5
+    style VSNET fill:none,stroke:#BDBDBD,stroke-width:1px,stroke-dasharray:5 5
 ```
 
-## Network Security Groups (NSGs)
+> **Naming gotcha**: `vm-postgresql-vector` is named like a VM but is a managed
+> **PostgreSQL Flexible Server** (`Microsoft.DBforPostgreSQL/flexibleServers`) —
+> a PaaS resource, not `Microsoft.Compute/virtualMachines`. Its storage
+> ("the volume") is an internal property of the Flexible Server resource, not
+> a separate disk you'll find in a VM/disk inventory. The only genuine VM in
+> this resource group is the document embedder (`vm-epic-search-embedder`),
+> which does have its own OS disk.
+
+### Network Security Groups (NSGs)
 
 | NSG | Purpose | Key Rules |
 |-----|---------|-----------|
-| Frontend NSG | Secures web UI components | - Allow HTTPS inbound - Allow health probe |
-| API NSG | Protects API services | - Allow internal subnet traffic - Block external access |
-| Database NSG | Secures database access | - Allow API subnet access - Block external access |
-| VM NSG | Controls VM access | - Allow maintenance access - Allow internal traffic |
+| Frontend NSG | Secures search-web | Allow HTTPS inbound from internet, allow health probe |
+| API NSG | Protects search-api / search-vector-api | Allow traffic from Frontend/VM subnets only, block external access |
+| Database NSG | Secures PostgreSQL | Allow API subnet only, block all external access |
+| VM NSG | Controls embedder VM access | Allow maintenance/management access, allow outbound to EPIC API + object storage |
+
+### Resource Inventory (by category)
+
+| Category | Resources |
+|----------|-----------|
+| Compute | `search-web`, `search-api`, `search-vector-api` (Azure App Service); `vm-epic-search-embedder` (VM) |
+| Database | `vm-postgresql-vector` (PostgreSQL Flexible Server + pgvector) |
+| AI | Azure OpenAI / Microsoft Foundry resource (gpt-4o, ada-002) — currently scoped under the **Test** environment |
+| Networking | VNet, Frontend/API/Database/VM subnets, NSGs per subnet, private endpoints for all internal service-to-service calls |
+| Identity | Keycloak OIDC (BC Gov-managed, external to this resource group) |
+| Secrets | Azure Key Vault (referenced by App Service application settings) |
 
 ## BC Gov Landing Zone Implementation
 
@@ -69,42 +102,39 @@ graph TB
 
 ![BC Government Landing Zone Architecture](BCGovLandingZone.svg)
 
-The application is built on the BC Government Landing Zone architecture, which provides a standardized approach to deploying applications in the Azure cloud environment.
+The application is built on the BC Government Landing Zone architecture,
+which provides a standardized approach to deploying applications in Azure,
+including mandatory hub/spoke networking, centrally-managed NSGs, and
+Azure Policy guardrails.
 
-For more details, see the [BC Gov Landing Zone Documentation](https://developer.gov.bc.ca/docs/default/component/public-cloud-techdocs/azure/get-started-with-azure/bc-govs-azure-landing-zone-overview/)
+See the [BC Gov Landing Zone documentation](https://developer.gov.bc.ca/docs/default/component/public-cloud-techdocs/azure/get-started-with-azure/bc-govs-azure-landing-zone-overview/).
 
 ## Security & Compliance
 
-- All internal services use Private Endpoints
-- Network isolation through subnet segregation
-- NSG rules following least-privilege access
-- Compliance with BC Government security standards
+- All internal service-to-service traffic (`search-web → search-api`,
+  `search-api → search-vector-api`, `→ PostgreSQL`, `→ Azure OpenAI`) uses
+  Private Endpoints — nothing except `search-web` has a public ingress.
+- Network isolation via subnet segregation, one NSG per subnet, least-privilege rules.
+- User identity and role (`viewer`/`admin`) is established by Keycloak OIDC and
+  enforced by `search-api` on every request — see [SECURITY.md](SECURITY.md) for
+  the authentication/authorization flow and other STRA-relevant controls.
+- Secrets (`AZURE_OPENAI_API_KEY`, `VECTOR_DB_URL`, S3 credentials, `SECRET_KEY`)
+  are supplied as App Service application settings sourced from Azure Key Vault
+  — never committed to source control.
+- Compliance with BC Government cloud security standards (Landing Zone baseline).
 
-## LLM Service Deployment Options
+## LLM Service
 
-The system requires an LLM service and supports two deployment configurations:
+The system is coded to support two LLM providers, selected via `LLM_PROVIDER`:
 
-### OLLAMA Deployment
+| Provider | Status in this deployment | Notes |
+|----------|---------------------------|-------|
+| **Azure OpenAI** (`LLM_PROVIDER=openai`) | **Live** — the only provider actually configured in dev/test/prod | gpt-4o for extraction/summarization, ada-002 for embeddings. Private Endpoint; data stays within the Azure OpenAI tenant resource. |
+| Ollama (`LLM_PROVIDER=ollama`) | Present in code, **not deployed** | Would require a self-hosted model-serving VM; no such VM exists in `rg-epic-search` today. Treat as dormant/unused for threat-modeling purposes unless a future deployment re-enables it. |
 
-| Component | Resource Type | Configuration |
-|-----------|---------------|---------------|
-| OLLAMA Service | Azure VM | Self-hosted model serving with configurable models |
-| Network | VM Subnet + Private Endpoint | Secured access within VNet |
-| Model Storage | VM Local Storage | Downloaded models cached locally |
-| Configuration | Environment Variables | `MODEL_NAME`, `MODEL_VERSION` |
-
-### Azure OpenAI Deployment
-
-| Component | Resource Type | Configuration |
-|-----------|---------------|---------------|
-| Azure OpenAI | Azure OpenAI Service | Managed service with GPT models |
-| Network | Private Endpoint | Secured access within VNet |
-| Model Access | Azure Managed | GPT-3.5-turbo, GPT-4, or other available models |
-| Configuration | Environment Variables | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_KEY` |
-
-**Deployment Selection**: Set `LLM_PROVIDER=ollama` or `LLM_PROVIDER=azure_openai` to choose deployment type.
-
-**Note**: Both options provide the same API interface to the Web API component, ensuring consistent application behavior regardless of the chosen LLM provider.
+**Configuration**: `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`,
+`AZURE_OPENAI_DEPLOYMENT` (and an optional separate
+`AZURE_OPENAI_EXTRACTION_DEPLOYMENT` for a cheaper extraction model).
 
 ## Azure Implementation Architecture
 
@@ -112,36 +142,32 @@ The system requires an LLM service and supports two deployment configurations:
 
 ```mermaid
 graph TB
-    %% Nodes
-    WebUI["Web UI<br>(React App)<br>VITE/NGINX<br>Azure App Service"]
-    WebAPI["Web API<br>Python Flask Orchestrator<br>Private Endpoint Only<br>Azure App Service"]
-    VectorAPI["Vector API<br>Python Flask Query Engine<br>Private Endpoint<br>Azure App Service"]
-    VectorDB["Vector Database<br>Azure PostgreSQL Flexible Server<br>Private Endpoint"]
-    LLM["LLM Service<br>OLLAMA or Azure OpenAI<br>VM or Azure Service<br>Private Endpoint"]
-    Embedder["Document Embedder<br>Python Processor<br>VM<br>Manual Trigger"]
     Client["Client Browser"]
-    
-    %% NSG nodes
+    WebUI["search-web<br/>React App, VITE/NGINX<br/>Azure App Service"]
+    WebAPI["search-api<br/>Python Flask Orchestrator<br/>Private Endpoint Only<br/>Azure App Service"]
+    VectorAPI["search-vector-api<br/>Python Flask Query Engine<br/>Private Endpoint<br/>Azure App Service"]
+    VectorDB["vm-postgresql-vector<br/>Azure PostgreSQL Flexible Server<br/>Private Endpoint"]
+    AOAI["Azure OpenAI<br/>gpt-4o + ada-002<br/>Private Endpoint"]
+    Embedder["vm-epic-search-embedder<br/>Python Processor VM<br/>Manual Trigger"]
+
     FNSG["Frontend NSG"]
     ANSG["API NSG"]
     DNSG["Database NSG"]
     VNSG["VM NSG"]
-    
-    %% Connections
+
     Client -->|HTTPS| WebUI
-    WebUI -->|NGINX Reverse Proxy<br>to Private Endpoint| WebAPI
+    WebUI -->|Private Endpoint| WebAPI
     WebAPI -->|Private Endpoint| VectorAPI
     VectorAPI -->|Private Endpoint| VectorDB
-    WebAPI -->|Private Endpoint| LLM
+    WebAPI -->|Private Endpoint| AOAI
+    VectorAPI -->|Private Endpoint| AOAI
     Embedder -->|Populates| VectorDB
-    
-    %% NSG connections - visual relationship
+
     FNSG -.->|Secures| FSNET
     ANSG -.->|Secures| ASNET
     DNSG -.->|Secures| DSNET
     VNSG -.->|Secures| VSNET
-    
-    %% Azure Virtual Network Structure
+
     subgraph VNET["Azure Virtual Network"]
         subgraph FSNET["Frontend Subnet"]
             WebUI
@@ -154,30 +180,21 @@ graph TB
             VectorDB
         end
         subgraph VSNET["VM Subnet"]
-            LLM
             Embedder
         end
     end
 
-    %% Styling
-    %% Azure Services - Cool Blues
     style WebUI fill:#E3F2FD,color:#1565C0,stroke:#90CAF9,stroke-width:2px
     style WebAPI fill:#E3F2FD,color:#1565C0,stroke:#90CAF9,stroke-width:2px
     style VectorAPI fill:#E3F2FD,color:#1565C0,stroke:#90CAF9,stroke-width:2px
     style VectorDB fill:#E3F2FD,color:#1565C0,stroke:#90CAF9,stroke-width:2px
-    style LLM fill:#E3F2FD,color:#1565C0,stroke:#90CAF9,stroke-width:2px
+    style AOAI fill:#E3F2FD,color:#1565C0,stroke:#90CAF9,stroke-width:2px
     style Embedder fill:#E3F2FD,color:#1565C0,stroke:#90CAF9,stroke-width:2px
-
-    %% Client - Sage Green
     style Client fill:#E8F5E9,color:#2E7D32,stroke:#81C784,stroke-width:2px
-
-    %% NSGs - Warm Orange for Security
     style FNSG fill:#FFF3E0,color:#E65100,stroke:#FFB74D,stroke-width:2px
     style ANSG fill:#FFF3E0,color:#E65100,stroke:#FFB74D,stroke-width:2px
     style DNSG fill:#FFF3E0,color:#E65100,stroke:#FFB74D,stroke-width:2px
     style VNSG fill:#FFF3E0,color:#E65100,stroke:#FFB74D,stroke-width:2px
-    
-    %% Network containers - Subtle Grey
     style VNET fill:none,stroke:#9E9E9E,stroke-width:2px
     style FSNET fill:none,stroke:#BDBDBD,stroke-width:1px,stroke-dasharray:5 5
     style ASNET fill:none,stroke:#BDBDBD,stroke-width:1px,stroke-dasharray:5 5

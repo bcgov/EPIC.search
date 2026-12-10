@@ -202,7 +202,7 @@ class VectorSearchClient:
             # Return tuple format (documents, document_chunks, api_response) for proper separation
             return documents, document_chunks, api_response
         except requests.exceptions.ConnectionError as e:
-            current_app.logger.error(f"Vector search API connection failed: {str(e)}")
+            current_app.logger.error(f"Vector search API connection failed: {str(e)}", exc_info=True)
             current_app.logger.error(f"Check if vector search service is running on: {vector_search_url}")
             # Return tuple format with empty documents, chunks and error response
             return [], [], {
@@ -215,8 +215,7 @@ class VectorSearchClient:
                 "error_type": "connection_error"
             }
         except requests.exceptions.HTTPError as e:
-            # Log specific HTTP errors like 500
-            current_app.logger.error(f"Vector search API HTTP error: {str(e)}")
+            current_app.logger.error(f"Vector search API HTTP error: {str(e)}", exc_info=True)
             if hasattr(e, 'response') and e.response is not None:
                 current_app.logger.error(f"HTTP Status: {e.response.status_code}")
                 try:
@@ -235,8 +234,7 @@ class VectorSearchClient:
                 "error_type": "http_error"
             }
         except Exception as e:
-            current_app.logger.error(f"Error calling vector search API: {str(e)}")
-            # Return tuple format with empty documents, chunks and error response
+            current_app.logger.error(f"Error calling vector search API: {str(e)}", exc_info=True)
             return [], [], {
                 "vector_search": {
                     "documents": [],
@@ -262,7 +260,7 @@ class VectorSearchClient:
             response.raise_for_status()
             return response.json().get("matches", [])
         except Exception as exc:
-            current_app.logger.warning(f"Embedding project match failed (will fall back to LLM): {exc}")
+            current_app.logger.warning(f"Embedding project match failed (will fall back to LLM): {exc}", exc_info=True)
             return []
 
     @staticmethod
@@ -297,7 +295,7 @@ class VectorSearchClient:
             
             return response.json()
         except Exception as e:
-            current_app.logger.error(f"Error calling vector search document similarity API: {str(e)}")
+            current_app.logger.error(f"Error calling vector search document similarity API: {str(e)}", exc_info=True)
             return {}
 
     # =============================================================================

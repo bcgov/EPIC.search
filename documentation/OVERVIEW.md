@@ -70,21 +70,33 @@ graph TB
 
 ## Documentation Structure
 
-Detailed documentation is split into two main areas:
+Detailed documentation is split into four main areas:
 
 ### [Application Architecture](ARCHITECTURE.md)
 
 - Component interactions and data flow
+- Query routing tiers and the RAG pipeline
 - AI models and configurations
-- Search and retrieval processes
 - Document processing pipeline
+
+### [Data Flow](DATAFLOW.md)
+
+- Trust-boundary diagram (where data crosses from one zone to another)
+- Ingestion and query sequence diagrams
+- Data retention and privacy
 
 ### [Infrastructure & Deployment](INFRASTRUCTURE.md)
 
-- Azure implementation details
-- Network architecture and security
+- Azure implementation details, real resource names
+- Network architecture and security groups
 - BC Gov Landing Zone integration
 - Environment configurations
+
+### [Security Overview](SECURITY.md)
+
+- Authentication/authorization flow (Keycloak OIDC, RBAC)
+- Data classification and external dependencies
+- Encryption, resilience controls, and known gaps — the starting point for a STRA review
 
 ## Current Status
 
@@ -94,4 +106,5 @@ EPIC.search is deployed in the BC Gov Landing Zone **Test** environment. For det
 
 - For developers: See [Application Architecture](ARCHITECTURE.md)
 - For deployment: See [Infrastructure & Deployment](INFRASTRUCTURE.md)
-- For API documentation: See [API Documentation](API.md)
+- For security review: See [Security Overview](SECURITY.md)
+- For API documentation: See each service's own README (`search-api/README.md`, `search-vector-api/README.md`)

@@ -401,7 +401,7 @@ SEARCH VARIATION STRATEGIES:
                                 logger.info(f"🤖 AGENT: Salvaged {len(salvaged_plan)} valid execution steps")
                                 return salvaged_plan
                     except Exception as retry_err:
-                        logger.error(f"🤖 AGENT: Retry attempt failed with error: {retry_err}")
+                        logger.error(f"🤖 AGENT: Retry attempt failed with error: {retry_err}", exc_info=True)
                     
                     return []
             else:
@@ -409,8 +409,8 @@ SEARCH VARIATION STRATEGIES:
                 return []
                 
         except Exception as e:
-            logger.error(f"🤖 AGENT: Error in LLM planning: {e}")
-            logger.error(f"🤖 AGENT: Exception type: {type(e)}")
+            logger.error(f"🤖 AGENT: Error in LLM planning: {e}", exc_info=True)
+            logger.error(f"🤖 AGENT: Exception type: {type(e)}", exc_info=True)
             logger.error(f"🤖 AGENT: Exception traceback:", exc_info=True)
             return []
     
@@ -3633,7 +3633,7 @@ def handle_agent_query(query: str, reason: str, llm_client=None, user_location: 
         }
         
     except Exception as e:
-        logger.error(f"🤖 AGENT: Error in agent processing: {e}")
+        logger.error(f"🤖 AGENT: Error in agent processing: {e}", exc_info=True)
         logger.info("=" * 60)
         
         return {
